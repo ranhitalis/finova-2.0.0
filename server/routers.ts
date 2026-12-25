@@ -61,9 +61,11 @@ const insightSchema = z.object({
 });
 
 async function createMarketInsight(question: string, runtimeApiKey?: string, context?: unknown) {
-  const apiKey = runtimeApiKey?.trim() || process.env.XAI_API_KEY || process.env.OPENAI_API_KEY;
+  const rawApiKey = runtimeApiKey?.trim() || process.env.XAI_API_KEY || process.env.OPENAI_API_KEY;
+  const apiKey = rawApiKey?.replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
   const isGrok = Boolean(runtimeApiKey?.trim() || process.env.XAI_API_KEY);
   if (!apiKey) throw new Error("GROK_NOT_CONFIGURED: добавьте XAI API key в настройках или XAI_API_KEY на сервере");
+  if (!/^[\x21-\x7E]+$/.test(apiKey)) throw new Error("GROK_KEY_INVALID: ключ содержит недопустимые символы. Вставьте оригинальный ASCII-ключ xAI без кавычек и переносов строк");
   const response = await fetch(isGrok ? "https://api.x.ai/v1/chat/completions" : "https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
