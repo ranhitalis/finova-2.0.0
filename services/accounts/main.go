@@ -7,26 +7,30 @@ import (
 	"os"
 )
 
-type Account struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Balance  int64  `json:"balance"`
-	Currency string `json:"currency"`
-	Status   string `json:"status"`
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("content-type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
 }
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "accounts"})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "accounts"})
 	})
 	mux.HandleFunc("GET /v1/accounts", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("content-type", "application/json")
-		json.NewEncoder(w).Encode([]Account{
-			{ID: "acc_main", Name: "Основной счёт", Balance: 38439000, Currency: "RUB", Status: "active"},
-			{ID: "acc_savings", Name: "Накопительный счёт", Balance: 21000000, Currency: "RUB", Status: "active"},
+		// No demo accounts are seeded. The production implementation must read
+		// accounts from the configured repository or return an empty collection.
+		writeJSON(w, http.StatusOK, []any{})
+	})
+	mux.HandleFunc("POST /v1/accounts", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusNotImplemented, map[string]any{
+			"error": map[string]any{
+				"code":      "ACCOUNT_REPOSITORY_NOT_CONFIGURED",
+				"message":   "Account persistence is not configured yet; no fake account was created.",
+				"retryable": false,
+			},
 		})
 	})
 
