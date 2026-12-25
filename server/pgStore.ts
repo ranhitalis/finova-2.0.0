@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { Request } from "express";
+import type { BrokerRow } from "./brokerImport";
 
 const connectionString = process.env.FINOVA_POSTGRES_URL;
 if (!connectionString || !connectionString.startsWith("postgres")) {
@@ -116,6 +117,46 @@ export async function buyAsset(userId: string, ticker: string, assetType: string
       await client.query("INSERT INTO transactions (id,account_id,type,amount_minor,description,idempotency_key) VALUES ($1,$2,'investment',$3,$4,$5)", [crypto.randomUUID(), account.id, -totalMinor, `Покупка ${normalizedTicker} · ${quantity} ед.`, crypto.randomUUID()]);
       await client.query("COMMIT");
       return { ticker: normalizedTicker, quantity, priceMinor, totalMinor };
+    } catch (error) { await client.query("ROLLBACK"); throw error; }
+  });
+}
+
+export async function importBrokerRows(userId: string, rows: BrokerRow[], batchId: string) {
+  if (!rows.length) throw new Error("Выписка не содержит операций");
+  return withClient(async client => {
+    await client.query("BEGIN");
+    try {
+      const account = (await client.query("SELECT id FROM accounts WHERE user_id=$1 ORDER BY created_at LIMIT 1 FOR UPDATE", [userId])).rows[0] as { id: string } | undefined;
+      if (!account) throw new Error("У пользователя нет счёта для импорта");
+      let imported = 0;
+      let skipped = 0;
+      const warnings: string[] = [];
+      for (const row of rows) {
+        const inserted = await client.query("INSERT INTO transactions (id,account_id,type,amount_minor,currency,description,status,created_at,source_type,external_id,instrument_id,trade_date,import_batch_id) VALUES ($1,$2,'broker_import',$3,$4,$5,'posted',$6,'broker_statement',$7,$8,$6,$9) ON CONFLICT DO NOTHING", [crypto.randomUUID(), account.id, row.amountMinor, row.currency, row.description, row.tradeDate, row.externalId, row.ticker ?? null, batchId]);
+        if (!inserted.rowCount) { skipped += 1; continue; }
+        imported += 1;
+        await client.query("UPDATE accounts SET balance_minor=balance_minor+$1 WHERE id=$2", [row.amountMinor, account.id]);
+        if (!row.ticker || !row.quantity || row.quantity <= 0) continue;
+        const side = row.side ?? (row.amountMinor < 0 ? "buy" : "sell");
+        const priceMinor = row.priceMinor && row.priceMinor > 0 ? row.priceMinor : Math.max(1, Math.round(Math.abs(row.amountMinor) / row.quantity));
+        const position = (await client.query("SELECT id,quantity,average_price_minor AS \"averagePriceMinor\" FROM positions WHERE user_id=$1 AND ticker=$2 FOR UPDATE", [userId, row.ticker])).rows[0] as { id: string; quantity: number; averagePriceMinor: number } | undefined;
+        if (side === "buy") {
+          if (position) {
+            const nextQuantity = Number(position.quantity) + row.quantity;
+            const nextAverage = Math.round(((Number(position.quantity) * Number(position.averagePriceMinor)) + (row.quantity * priceMinor)) / nextQuantity);
+            await client.query("UPDATE positions SET quantity=$1,average_price_minor=$2,current_price_minor=$3,asset_type=$4 WHERE id=$5", [nextQuantity, nextAverage, priceMinor, row.assetType ?? "stock", position.id]);
+          } else {
+            await client.query("INSERT INTO positions (id,user_id,ticker,asset_type,quantity,average_price_minor,current_price_minor,currency) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)", [crypto.randomUUID(), userId, row.ticker, row.assetType ?? "stock", row.quantity, priceMinor, priceMinor, row.currency]);
+          }
+        } else if (position) {
+          const nextQuantity = Number(position.quantity) - row.quantity;
+          if (nextQuantity < -1e-9) warnings.push(`${row.ticker}: продажа превышает импортированное количество, позиция не изменена`);
+          else if (nextQuantity <= 1e-9) await client.query("DELETE FROM positions WHERE id=$1", [position.id]);
+          else await client.query("UPDATE positions SET quantity=$1,current_price_minor=$2 WHERE id=$3", [nextQuantity, priceMinor, position.id]);
+        } else warnings.push(`${row.ticker}: продажа пропущена в портфеле — позиция не была импортирована`);
+      }
+      await client.query("COMMIT");
+      return { batchId, imported, skipped, warnings };
     } catch (error) { await client.query("ROLLBACK"); throw error; }
   });
 }

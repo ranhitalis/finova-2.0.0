@@ -4,7 +4,9 @@ import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import { buyAsset, createInternalTransfer, getAiHistory, getDashboard, openDeposit, saveAiMessage, registerLocalUser, loginLocalUser, getLocalUserFromRequest, revokeLocalSession } from "./store";
+import crypto from "node:crypto";
+import { buyAsset, createInternalTransfer, getAiHistory, getDashboard, importBrokerRows, openDeposit, saveAiMessage, registerLocalUser, loginLocalUser, getLocalUserFromRequest, revokeLocalSession } from "./store";
+import { parseBrokerCsv } from "./brokerImport";
 
 const localSessionCookie = {
   httpOnly: true,
@@ -18,12 +20,6 @@ async function requireLocalUser(req: Parameters<typeof getLocalUserFromRequest>[
   if (!user) throw new TRPCError({ code: "UNAUTHORIZED", message: "Требуется войти в аккаунт Finova" });
   return user.id;
 }
-
-const fallbackNews = [
-  { id: "fallback-1", tag: "МАКРО", title: "Макроэкономические индикаторы и решения центральных банков", source: "Google News · Экономика", sourceUrl: "https://news.google.com/search?q=%D0%BC%D0%B0%D0%BA%D1%80%D0%BE%D1%8D%D0%BA%D0%BE%D0%BD%D0%BE%D0%BC%D0%B8%D0%BA%D0%B0", publishedAt: new Date().toISOString(), impact: "Анализ AI доступен" },
-  { id: "fallback-2", tag: "БИРЖА", title: "Динамика акций, облигаций и биржевых индексов", source: "Google News · Биржа", sourceUrl: "https://news.google.com/search?q=%D0%B1%D0%B8%D1%80%D0%B6%D0%B0+%D0%B0%D0%BA%D1%86%D0%B8%D0%B8+%D0%BE%D0%B1%D0%BB%D0%B8%D0%B3%D0%B0%D1%86%D0%B8%D0%B8", publishedAt: new Date().toISOString(), impact: "Анализ AI доступен" },
-  { id: "fallback-3", tag: "КРИПТО", title: "Новости крипторынка, Bitcoin, Ethereum и регулирования", source: "Google News · Крипто", sourceUrl: "https://news.google.com/search?q=%D0%BA%D1%80%D0%B8%D0%BF%D1%82%D0%BE+Bitcoin+Ethereum", publishedAt: new Date().toISOString(), impact: "Высокая волатильность" },
-];
 
 function decodeXml(value: string) {
   return value.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").trim();
@@ -48,17 +44,26 @@ async function fetchMarketNews(category = "all") {
       const link = item.match(/<link>([\s\S]*?)<\/link>/)?.[1]?.trim() || "https://news.google.com/";
       return { id: `news-${index}-${Date.now()}`, tag: category === "all" ? "РЫНОК" : category.toUpperCase(), title: rawTitle, source, sourceUrl: link, publishedAt: read("pubDate"), impact: "Анализ AI доступен" };
     }).filter(item => item.title);
-    return items.length ? items : fallbackNews;
+    return items;
   } catch (error) {
     console.warn("[News] RSS unavailable", error instanceof Error ? error.message : error);
-    return fallbackNews;
+    return [];
   }
 }
+
+const insightSchema = z.object({
+  sentiment: z.string().min(1).max(80),
+  summary: z.string().min(1).max(6000),
+  risk: z.string().min(1).max(120),
+  suggestedAction: z.string().min(1).max(120),
+  sources: z.array(z.string()).max(20),
+  disclaimer: z.string().min(1).max(1000),
+});
 
 async function createMarketInsight(question: string, runtimeApiKey?: string, context?: unknown) {
   const apiKey = runtimeApiKey?.trim() || process.env.XAI_API_KEY || process.env.OPENAI_API_KEY;
   const isGrok = Boolean(runtimeApiKey?.trim() || process.env.XAI_API_KEY);
-  if (!apiKey) return { sentiment: "neutral", summary: "AI-ключ ещё не настроен в окружении сервера.", risk: "unknown", suggestedAction: "research", sources: [], disclaimer: "Добавьте XAI_API_KEY в секреты проекта." };
+  if (!apiKey) throw new Error("GROK_NOT_CONFIGURED: добавьте XAI API key в настройках или XAI_API_KEY на сервере");
   const response = await fetch(isGrok ? "https://api.x.ai/v1/chat/completions" : "https://api.openai.com/v1/chat/completions", {
     method: "POST",
     headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
@@ -67,7 +72,7 @@ async function createMarketInsight(question: string, runtimeApiKey?: string, con
       temperature: 0.2,
       response_format: { type: "json_object" },
       messages: [
-        { role: "system", content: "Ты AI-помощник финансового приложения. Отвечай по-русски и ТОЛЬКО валидным JSON-объектом без markdown в формате {\"sentiment\":\"string\",\"summary\":\"string\",\"risk\":\"string\",\"suggestedAction\":\"string\",\"sources\":[\"string\"],\"disclaimer\":\"string\"}. Не давай персональных инвестиционных рекомендаций, всегда указывай риски и дисклеймер." },
+        { role: "system", content: "Ты AI-помощник финансового приложения. Отвечай по-русски и ТОЛЬКО валидным JSON-объектом без markdown в формате {\"sentiment\":\"string\",\"summary\":\"string\",\"risk\":\"string\",\"suggestedAction\":\"string\",\"sources\":[\"string\"],\"disclaimer\":\"string\"}. В sources указывай только id новостей из переданного internetNews, не названия и не выдуманные ссылки. Не давай персональных инвестиционных рекомендаций, всегда указывай риски и дисклеймер." },
         { role: "user", content: `${question}\n\nКонтекст учебного портфеля Finova и свежий интернет-контекст (используй только для анализа, не раскрывай ключи):\n${JSON.stringify(context ?? {}, null, 2)}` },
       ],
     }),
@@ -78,7 +83,11 @@ async function createMarketInsight(question: string, runtimeApiKey?: string, con
     throw new Error(`AI provider returned ${response.status}`);
   }
   const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
-  return JSON.parse(payload.choices?.[0]?.message?.content ?? "{}");
+  const parsed = insightSchema.parse(JSON.parse(payload.choices?.[0]?.message?.content ?? "{}"));
+  const validSourceIds = new Set(Array.isArray((context as { internetNews?: Array<{ id?: string }> } | undefined)?.internetNews)
+    ? (context as { internetNews: Array<{ id?: string }> }).internetNews.map(item => item.id).filter((id): id is string => Boolean(id))
+    : []);
+  return { ...parsed, sources: parsed.sources.filter(sourceId => validSourceIds.has(sourceId)) };
 }
 
 export const appRouter = router({
@@ -112,7 +121,7 @@ export const appRouter = router({
       const actorId = await requireLocalUser(ctx.req);
       await saveAiMessage(actorId, "user", input.question);
       const [dashboard, internetNews] = await Promise.all([getDashboard(actorId), fetchMarketNews("all")]);
-      const answer = await createMarketInsight(input.question, input.apiKey, { dashboard, internetNews: internetNews.slice(0, 8).map(item => ({ title: item.title, source: item.source, publishedAt: item.publishedAt, impact: item.impact })) });
+      const answer = await createMarketInsight(input.question, input.apiKey, { dashboard, internetNews: internetNews.slice(0, 8).map(item => ({ id: item.id, title: item.title, source: item.source, sourceUrl: item.sourceUrl, publishedAt: item.publishedAt, impact: item.impact })) });
       await saveAiMessage(actorId, "assistant", JSON.stringify(answer));
       return answer;
     }),
@@ -122,6 +131,15 @@ export const appRouter = router({
     transfer: publicProcedure.input(z.object({ amountMinor: z.number().int().positive(), description: z.string().min(2).max(120) })).mutation(async ({ input, ctx }) => createInternalTransfer(await requireLocalUser(ctx.req), input.amountMinor, input.description)),
     openDeposit: publicProcedure.input(z.object({ name: z.string().min(2).max(80), principalMinor: z.number().int().positive(), annualRateBps: z.number().int().positive(), termMonths: z.number().int().positive().max(120) })).mutation(async ({ input, ctx }) => openDeposit(await requireLocalUser(ctx.req), input.name, input.principalMinor, input.annualRateBps, input.termMonths)),
     buyAsset: publicProcedure.input(z.object({ ticker: z.string().trim().min(1).max(20), assetType: z.enum(["stock", "bond", "crypto", "fund"]), quantity: z.number().positive().max(1_000_000), priceMinor: z.number().int().positive() })).mutation(async ({ input, ctx }) => buyAsset(await requireLocalUser(ctx.req), input.ticker, input.assetType, input.quantity, input.priceMinor)),
+    importBrokerStatement: publicProcedure.input(z.object({ fileName: z.string().min(1).max(180), contentBase64: z.string().min(1).max(7_000_000) })).mutation(async ({ input, ctx }) => {
+      const actorId = await requireLocalUser(ctx.req);
+      if (!/\.csv$/i.test(input.fileName)) throw new TRPCError({ code: "BAD_REQUEST", message: "Первая версия импорта поддерживает только CSV-файлы" });
+      let decoded: string;
+      try { decoded = Buffer.from(input.contentBase64, "base64").toString("utf8"); } catch { throw new TRPCError({ code: "BAD_REQUEST", message: "Не удалось прочитать файл" }); }
+      const parsed = parseBrokerCsv(decoded);
+      const result = await importBrokerRows(actorId, parsed.rows, crypto.randomUUID());
+      return { ...result, warnings: [...parsed.warnings, ...result.warnings], rows: parsed.rows.length, fileName: input.fileName };
+    }),
     aiHistory: publicProcedure.query(async ({ ctx }) => getAiHistory(await requireLocalUser(ctx.req))),
   }),
 });

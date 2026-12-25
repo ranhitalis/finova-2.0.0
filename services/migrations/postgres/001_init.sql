@@ -14,3 +14,9 @@ CREATE TABLE IF NOT EXISTS notifications (id UUID PRIMARY KEY DEFAULT gen_random
 CREATE INDEX IF NOT EXISTS idx_transactions_account_created ON transactions(account_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_news_category_published ON news_articles(category, published_at DESC);
 ALTER TABLE positions ADD COLUMN IF NOT EXISTS current_price_minor BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS source_type TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS external_id TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS instrument_id TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS trade_date TIMESTAMPTZ;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS import_batch_id TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_account_external ON transactions(account_id, external_id) WHERE external_id IS NOT NULL;

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import type { Request } from "express";
+import type { BrokerRow } from "./brokerImport";
 
 const dataDir = process.env.FINOVA_DATA_DIR || path.resolve(process.cwd(), ".data");
 fs.mkdirSync(dataDir, { recursive: true });
@@ -20,28 +21,32 @@ CREATE TABLE IF NOT EXISTS positions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS ai_messages (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 `);
 try { db.exec("ALTER TABLE users ADD COLUMN password_hash TEXT"); } catch { /* already migrated */ }
+for (const statement of [
+  "ALTER TABLE transactions ADD COLUMN currency TEXT NOT NULL DEFAULT 'RUB'",
+  "ALTER TABLE transactions ADD COLUMN source_type TEXT NOT NULL DEFAULT 'manual'",
+  "ALTER TABLE transactions ADD COLUMN external_id TEXT",
+  "ALTER TABLE transactions ADD COLUMN instrument_id TEXT",
+  "ALTER TABLE transactions ADD COLUMN trade_date TEXT",
+  "ALTER TABLE transactions ADD COLUMN import_batch_id TEXT",
+]) { try { db.exec(statement); } catch { /* already migrated */ } }
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_account_external ON transactions(account_id, external_id) WHERE external_id IS NOT NULL");
 
-const defaultUserId = "demo-user";
-const existing = db.prepare("SELECT id FROM users WHERE id = ?").get(defaultUserId);
-if (!existing) {
-  const insertUser = db.prepare("INSERT INTO users (id, email, name, role) VALUES (?, ?, ?, ?)");
-  const insertAccount = db.prepare("INSERT OR IGNORE INTO accounts (id, user_id, name, balance_minor) VALUES (?, ?, ?, ?)");
-  const insertTx = db.prepare("INSERT INTO transactions (id, account_id, type, amount_minor, description) VALUES (?, ?, ?, ?, ?)");
-  const insertPosition = db.prepare("INSERT OR IGNORE INTO positions (id, user_id, ticker, asset_type, quantity, average_price_minor, current_price_minor) VALUES (?, ?, ?, ?, ?, ?, ?)");
-  const seed = db.transaction(() => {
-    insertUser.run(defaultUserId, "demo@finova.local", "Учебный профиль", "admin");
-    insertAccount.run("acc-main", defaultUserId, "Основной счёт", 38439000);
-    insertAccount.run("acc-saving", defaultUserId, "Накопительный счёт", 21000000);
-    insertTx.run(crypto.randomUUID(), "acc-main", "credit", 2500000, "Пополнение счёта");
-    insertTx.run(crypto.randomUUID(), "acc-main", "debit", -489000, "Яндекс Маркет");
-    insertPosition.run("pos-sber", defaultUserId, "SBER", "stock", 120, 26500, 31200);
-    insertPosition.run("pos-ofz", defaultUserId, "OFZ26241", "bond", 50, 98700, 100200);
-    insertPosition.run("pos-btc", defaultUserId, "BTC", "crypto", 0.08, 560000000, 612000000);
-  });
-  seed();
+// Версии до 1.1 автоматически создавали demo-user с выдуманными остатками.
+// Удаляем только незарегистрированный технический профиль; реальные профили не затрагиваются.
+const legacyDemo = db.prepare("SELECT id, password_hash FROM users WHERE id='demo-user' AND email='demo@finova.local'").get() as { id: string; password_hash?: string } | undefined;
+if (legacyDemo && !legacyDemo.password_hash) {
+  db.transaction(() => {
+    db.prepare("DELETE FROM transactions WHERE account_id IN (SELECT id FROM accounts WHERE user_id='demo-user')").run();
+    db.prepare("DELETE FROM deposits WHERE user_id='demo-user'").run();
+    db.prepare("DELETE FROM positions WHERE user_id='demo-user'").run();
+    db.prepare("DELETE FROM ai_messages WHERE user_id='demo-user'").run();
+    db.prepare("DELETE FROM sessions WHERE user_id='demo-user'").run();
+    db.prepare("DELETE FROM accounts WHERE user_id='demo-user'").run();
+    db.prepare("DELETE FROM users WHERE id='demo-user'").run();
+  })();
 }
 
-export function getDashboard(userId = defaultUserId) {
+export function getDashboard(userId: string) {
   const accounts = db.prepare("SELECT id, name, balance_minor as balanceMinor, currency, status FROM accounts WHERE user_id = ? ORDER BY created_at").all(userId);
   const transactions = db.prepare("SELECT t.id, t.type, t.amount_minor as amountMinor, t.description, t.created_at as createdAt, a.name as accountName FROM transactions t JOIN accounts a ON a.id=t.account_id WHERE a.user_id=? ORDER BY t.created_at DESC LIMIT 20").all(userId);
   const positions = db.prepare("SELECT ticker, asset_type as assetType, quantity, average_price_minor as averagePriceMinor, current_price_minor as currentPriceMinor, (quantity * (current_price_minor - average_price_minor)) as pnlMinor FROM positions WHERE user_id=?").all(userId);
@@ -98,8 +103,47 @@ export function buyAsset(userId: string, ticker: string, assetType: string, quan
   })();
 }
 
+export function importBrokerRows(userId: string, rows: BrokerRow[], batchId: string) {
+  if (!rows.length) throw new Error("Выписка не содержит операций");
+  return db.transaction(() => {
+    const account = db.prepare("SELECT id FROM accounts WHERE user_id=? ORDER BY created_at LIMIT 1").get(userId) as { id: string } | undefined;
+    if (!account) throw new Error("У пользователя нет счёта для импорта");
+    let imported = 0;
+    let skipped = 0;
+    const warnings: string[] = [];
+    for (const row of rows) {
+      const inserted = db.prepare("INSERT OR IGNORE INTO transactions (id,account_id,type,amount_minor,currency,description,status,created_at,source_type,external_id,instrument_id,trade_date,import_batch_id) VALUES (?,?,?,?,?,?,?, ?,?,?,?,?,?)")
+        .run(crypto.randomUUID(), account.id, "broker_import", row.amountMinor, row.currency, row.description, "posted", row.tradeDate, "broker_statement", row.externalId, row.ticker ?? null, row.tradeDate, batchId);
+      if (!inserted.changes) { skipped += 1; continue; }
+      imported += 1;
+      db.prepare("UPDATE accounts SET balance_minor=balance_minor+? WHERE id=?").run(row.amountMinor, account.id);
+      if (!row.ticker || !row.quantity || row.quantity <= 0) continue;
+      const side = row.side ?? (row.amountMinor < 0 ? "buy" : "sell");
+      const priceMinor = row.priceMinor && row.priceMinor > 0 ? row.priceMinor : Math.max(1, Math.round(Math.abs(row.amountMinor) / row.quantity));
+      const position = db.prepare("SELECT id,quantity,average_price_minor as averagePriceMinor FROM positions WHERE user_id=? AND ticker=?").get(userId, row.ticker) as { id: string; quantity: number; averagePriceMinor: number } | undefined;
+      if (side === "buy") {
+        if (position) {
+          const nextQuantity = Number(position.quantity) + row.quantity;
+          const nextAverage = Math.round(((Number(position.quantity) * Number(position.averagePriceMinor)) + (row.quantity * priceMinor)) / nextQuantity);
+          db.prepare("UPDATE positions SET quantity=?,average_price_minor=?,current_price_minor=?,asset_type=? WHERE id=?").run(nextQuantity, nextAverage, priceMinor, row.assetType ?? "stock", position.id);
+        } else {
+          db.prepare("INSERT INTO positions (id,user_id,ticker,asset_type,quantity,average_price_minor,current_price_minor,currency) VALUES (?,?,?,?,?,?,?,?)").run(crypto.randomUUID(), userId, row.ticker, row.assetType ?? "stock", row.quantity, priceMinor, priceMinor, row.currency);
+        }
+      } else if (position) {
+        const nextQuantity = Number(position.quantity) - row.quantity;
+        if (nextQuantity < -1e-9) warnings.push(`${row.ticker}: продажа превышает импортированное количество, позиция не изменена`);
+        else if (nextQuantity <= 1e-9) db.prepare("DELETE FROM positions WHERE id=?").run(position.id);
+        else db.prepare("UPDATE positions SET quantity=?,current_price_minor=? WHERE id=?").run(nextQuantity, priceMinor, position.id);
+      } else {
+        warnings.push(`${row.ticker}: продажа пропущена в портфеле — позиция не была импортирована`);
+      }
+    }
+    return { batchId, imported, skipped, warnings };
+  })();
+}
+
 export function saveAiMessage(userId: string, role: string, content: string) { db.prepare("INSERT INTO ai_messages (id,user_id,role,content) VALUES (?,?,?,?)").run(crypto.randomUUID(), userId, role, content); }
-export function getAiHistory(userId = defaultUserId) { return db.prepare("SELECT role, content, created_at as createdAt FROM ai_messages WHERE user_id=? ORDER BY created_at DESC LIMIT 50").all(userId); }
+export function getAiHistory(userId: string) { return db.prepare("SELECT role, content, created_at as createdAt FROM ai_messages WHERE user_id=? ORDER BY created_at DESC LIMIT 50").all(userId); }
 
 function hashPassword(password: string) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -120,11 +164,6 @@ function createSession(userId: string) {
 export function registerLocalUser(email: string, password: string, name: string) {
   const normalized = email.trim().toLowerCase();
   if (!/^\S+@\S+\.\S+$/.test(normalized) || password.length < 6 || name.trim().split(/\s+/).length < 2) throw new Error("Введите имя и фамилию, корректный email и пароль от 6 символов");
-  const seeded = db.prepare("SELECT id,password_hash FROM users WHERE id='demo-user'").get() as { id: string; password_hash?: string } | undefined;
-  if (seeded && !seeded.password_hash) {
-    db.prepare("UPDATE users SET email=?, name=?, password_hash=? WHERE id='demo-user'").run(normalized, name.trim(), hashPassword(password));
-    return createSession("demo-user");
-  }
   if (db.prepare("SELECT id FROM users WHERE email=?").get(normalized)) throw new Error("Пользователь с таким email уже существует");
   const id = crypto.randomUUID();
   db.transaction(() => {
