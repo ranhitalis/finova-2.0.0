@@ -1,0 +1,16 @@
+{
+  "event": "MarketInsightRequested",
+  "request": {
+    "portfolioId": "pf_038421",
+    "question": "Что происходит на рынке и стоит ли что-то менять?",
+    "locale": "ru-RU"
+  },
+  "responseSchema": {
+    "sentiment": "moderately_positive | neutral | moderately_negative",
+    "summary": "string",
+    "risk": "low | moderate | high",
+    "suggested_action": "observe | rebalance | research",
+    "sources": ["string"],
+    "disclaimer": "string"
+  }
+}

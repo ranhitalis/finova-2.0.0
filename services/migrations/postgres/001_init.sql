@@ -1,0 +1,16 @@
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), email TEXT NOT NULL UNIQUE, password_hash TEXT, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS sessions (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS accounts (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), name TEXT NOT NULL, currency CHAR(3) NOT NULL DEFAULT 'RUB', balance_minor BIGINT NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS transactions (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), account_id UUID NOT NULL REFERENCES accounts(id), type TEXT NOT NULL, amount_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL DEFAULT 'RUB', description TEXT NOT NULL, idempotency_key TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'posted', created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS deposits (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), account_id UUID NOT NULL REFERENCES accounts(id), name TEXT NOT NULL, principal_minor BIGINT NOT NULL, annual_rate_bps INTEGER NOT NULL, term_months INTEGER NOT NULL, opened_at TIMESTAMPTZ NOT NULL, maturity_at TIMESTAMPTZ NOT NULL, status TEXT NOT NULL DEFAULT 'active');
+CREATE TABLE IF NOT EXISTS positions (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), ticker TEXT NOT NULL, asset_type TEXT NOT NULL, quantity NUMERIC NOT NULL, average_price_minor BIGINT NOT NULL, current_price_minor BIGINT NOT NULL DEFAULT 0, currency CHAR(3) NOT NULL DEFAULT 'RUB');
+CREATE TABLE IF NOT EXISTS quotes (ticker TEXT PRIMARY KEY, price_minor BIGINT NOT NULL, currency CHAR(3) NOT NULL DEFAULT 'RUB', as_of TIMESTAMPTZ NOT NULL);
+CREATE TABLE IF NOT EXISTS news_articles (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), title TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT NOT NULL UNIQUE, category TEXT NOT NULL, published_at TIMESTAMPTZ, fetched_at TIMESTAMPTZ NOT NULL DEFAULT now(), summary TEXT);
+CREATE TABLE IF NOT EXISTS ai_conversations (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), title TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS ai_messages (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), conversation_id UUID NOT NULL REFERENCES ai_conversations(id), role TEXT NOT NULL, content TEXT NOT NULL, structured_json JSONB, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS notifications (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id), title TEXT NOT NULL, body TEXT NOT NULL, read_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS idx_transactions_account_created ON transactions(account_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_news_category_published ON news_articles(category, published_at DESC);
+ALTER TABLE positions ADD COLUMN IF NOT EXISTS current_price_minor BIGINT NOT NULL DEFAULT 0;

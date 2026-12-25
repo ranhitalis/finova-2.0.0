@@ -1,0 +1,38 @@
+openapi: 3.0.3
+info:
+  title: Finova Internal API
+  version: 0.1.0
+paths:
+  /v1/accounts:
+    get:
+      summary: List customer accounts
+      responses:
+        '200':
+          description: Account list
+  /v1/payments:
+    post:
+      summary: Create an idempotent payment
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          schema: { type: string }
+      responses:
+        '202': { description: Payment accepted }
+  /v1/deposits/offers:
+    get:
+      summary: Get available deposit products
+      responses:
+        '200': { description: Deposit offers }
+  /v1/investments/portfolio:
+    get:
+      summary: Get portfolio valuation and allocation
+      responses:
+        '200': { description: Portfolio snapshot }
+components:
+  schemas:
+    Money:
+      type: object
+      properties:
+        amount: { type: integer, format: int64 }
+        currency: { type: string, example: RUB }

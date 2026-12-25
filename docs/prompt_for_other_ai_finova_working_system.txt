@@ -1,0 +1,680 @@
+ТЕХНИЧЕСКОЕ ЗАДАНИЕ ДЛЯ ИИ-РАЗРАБОТЧИКА: ДОВЕСТИ FINOVA ДО РЕАЛЬНО РАБОТАЮЩЕГО СОСТОЯНИЯ
+
+Продукт: Finova
+Целевая платформа: Windows portable EXE, затем web
+Текущий приложенный артефакт: Finova-Portable-GoSQLite-fixed2.exe
+Главное требование: перестать имитировать готовность. Нужна рабочая система, в которой пользовательские действия реально проходят через backend, сохраняются в SQLite и дают проверяемый результат.
+
+
+1. КРИТИЧЕСКОЕ ПРАВИЛО
+
+Не утверждай, что функция работает, пока не выполнены все четыре условия:
+
+1. Кнопка доступна в интерфейсе.
+2. Она вызывает реальный backend use case.
+3. Результат сохраняется в базе данных или получает ответ от внешнего API.
+4. Есть автоматический или ручной smoke-тест, который подтверждает результат после перезапуска приложения.
+
+Нельзя заменять реализацию:
+
+- статическим текстом;
+- demo fallback;
+- одинаковым AI-ответом на разные вопросы;
+- фиктивной котировкой;
+- случайной новостью;
+- сообщением «действие выполнено», если база не изменилась;
+- заглушкой «в разработке», если кнопка уже отображается как рабочая.
+
+Если функция не готова, скрыть её из интерфейса или показать честный статус «не подключено». Нельзя выдавать незавершённую функцию за готовую.
+
+
+2. СНАЧАЛА ПРОВЕРЬ ИСХОДНЫЕ МАТЕРИАЛЫ
+
+Перед изменениями:
+
+1. Найди исходный репозиторий и рабочую директорию.
+2. Проверь, есть ли исходники backend и frontend.
+3. Проверь package/go.mod, конфигурацию сборки, миграции и тесты.
+4. Проверь, какой backend реально запускает приложенный EXE.
+5. Проверь, куда EXE пишет SQLite.
+6. Проверь, запускается ли backend через localhost.
+7. Проверь health/readiness endpoint.
+8. Проверь startup log.
+9. Проверь, есть ли в EXE production-зависимость от Vite, Node.js или временного каталога.
+10. Запусти EXE на Windows и проверь сценарий с чистым каталогом данных.
+
+Одного EXE недостаточно для полноценной доработки. Если исходного проекта нет, сначала сообщи: «Я могу проверить артефакт и составить отчёт, но не могу надёжно исправить backend без исходников». Не переписывай приложение вслепую по одному бинарному файлу.
+
+Не проси и не принимай API-ключи в чате. Ключи должны вводиться пользователем в защищённое поле приложения или через защищённые переменные окружения.
+
+
+3. ЦЕЛЕВОЕ ПОВЕДЕНИЕ ПРИЛОЖЕНИЯ
+
+В первой рабочей версии:
+
+- нет обязательной регистрации;
+- нет обязательного email/password login;
+- создаётся один локальный профиль;
+- данные сохраняются в SQLite;
+- после перезапуска данные не пропадают;
+- simulator-операции отделены от реального импортированного портфеля;
+- нет выдуманных расходов;
+- нет случайных покупок;
+- нет случайных котировок;
+- нет фальшивых новостей;
+- каждая цифра имеет источник или формулу;
+- AI получает реальный контекст пользователя;
+- при отсутствии внешнего сервиса показывается честная ошибка.
+
+Целевая последовательность первого запуска:
+
+1. Запустить Finova.
+2. Создать локальный профиль «Мой портфель».
+3. Создать или открыть SQLite в пользовательском каталоге.
+4. Показать empty state без фиктивных операций.
+5. Разрешить импорт реальной выписки или ручное добавление подтверждённой операции.
+6. Пересчитать позиции.
+7. Получить доступные реальные котировки.
+8. Загрузить настоящие новости.
+9. Передать контекст в Grok.
+10. Сохранить историю и результаты.
+11. Перезапустить EXE.
+12. Убедиться, что всё осталось.
+
+
+4. ОБЯЗАТЕЛЬНО ПРОВЕРЬ ВСЕ КНОПКИ
+
+Для каждой кнопки составь таблицу:
+
+- название кнопки;
+- экран;
+- frontend handler;
+- backend endpoint/use case;
+- таблицы, которые читаются или изменяются;
+- внешний API, если используется;
+- ожидаемый результат;
+- тест;
+- фактический статус.
+
+Проверить отдельно:
+
+- создание локального профиля;
+- импорт файла;
+- предпросмотр импорта;
+- подтверждение импорта;
+- отмену импорта;
+- добавление счёта;
+- добавление операции;
+- покупку simulator-актива;
+- продажу simulator-актива;
+- просмотр позиции;
+- просмотр истории операций;
+- обновление портфеля;
+- обновление котировок;
+- загрузку новостей;
+- открытие source links;
+- ввод пользовательского вопроса AI;
+- сохранение AI history;
+- настройки XAI key;
+- резервное копирование;
+- восстановление;
+- перезапуск backend;
+- выход и повторный запуск приложения.
+
+Ни одна кнопка не должна делать только window.location.reload() вместо обновления состояния или подтверждения результата. Перезагрузка допустима только после фактической успешной транзакции и проверки ответа backend.
+
+
+5. BACKEND ДОЛЖЕН БЫТЬ РЕАЛЬНЫМ
+
+Используй архитектуру с явным разделением:
+
+- HTTP/API transport;
+- application use cases;
+- domain calculations;
+- repositories;
+- external providers;
+- background workers;
+- persistence;
+- observability.
+
+Не помещай бизнес-логику только во frontend.
+Не считай, что изменение React state означает сохранение.
+Не возвращай HTTP 200 с текстом «готово», если use case завершился ошибкой.
+
+Каждый mutation должен иметь:
+
+- input validation;
+- idempotency key;
+- database transaction;
+- structured error;
+- audit log;
+- response с фактическим результатом;
+- тест rollback.
+
+Формат ошибки API:
+
+{
+  "error": {
+    "code": "PORTFOLIO_NOT_FOUND",
+    "message": "Портфель не найден",
+    "request_id": "...",
+    "retryable": false,
+    "details": {}
+  }
+}
+
+API не должен возвращать frontend HTML вместо JSON. Ошибка Unexpected token '<' означает, что frontend обратился не к JSON API или backend вернул index.html вместо ошибки.
+
+Обязательные endpoints:
+
+GET /api/health
+GET /api/readiness
+GET /api/profile
+GET /api/portfolio/summary
+GET /api/portfolio/positions
+GET /api/portfolio/transactions
+POST /api/imports/preview
+POST /api/imports/{id}/commit
+GET /api/imports/{id}/report
+GET /api/market/instruments/search
+GET /api/market/quotes/{instrument_id}
+GET /api/market/history/{instrument_id}
+GET /api/news
+GET /api/news/{id}
+GET /api/news/{id}/portfolio-impact
+POST /api/ai/analyze
+GET /api/ai/history
+GET /api/sources/status
+POST /api/backup
+POST /api/restore
+
+Health должен проверять процесс backend. Readiness должен проверять SQLite, а для web также PostgreSQL и обязательные зависимости.
+
+
+6. SQLITE ДЛЯ WINDOWS EXE
+
+SQLite должна находиться не внутри временной папки распаковки EXE и не внутри read-only ресурсов приложения.
+
+Используй каталог:
+
+%APPDATA%/Finova/data/finova.sqlite
+%APPDATA%/Finova/backups/
+%APPDATA%/Finova/logs/
+%APPDATA%/Finova/imports/
+%APPDATA%/Finova/cache/
+
+Настройки SQLite:
+
+- PRAGMA foreign_keys = ON;
+- WAL mode;
+- busy_timeout;
+- versioned migrations;
+- transaction boundaries;
+- integrity_check при запуске;
+- backup перед migration;
+- backup перед restore;
+- атомарная запись.
+
+При первом запуске не вставлять demo users, demo transactions и fake portfolio.
+
+Обязательные таблицы:
+
+- profiles;
+- accounts;
+- instruments;
+- transactions;
+- positions;
+- quotes;
+- data_sources;
+- news_articles;
+- news_instruments;
+- imports;
+- analytics_snapshots;
+- ai_conversations;
+- alerts;
+- audit_log;
+- schema_migrations;
+- job_queue или outbox_events.
+
+Каждая таблица должна иметь миграцию. Нельзя молча менять структуру базы при старте без записи версии миграции.
+
+
+7. РЕАЛЬНЫЕ ОПЕРАЦИИ И ПОРТФЕЛЬ
+
+Разделить источники операций:
+
+- imported_real — из брокерской выписки или API;
+- manual_confirmed — вручную внесённая подтверждённая операция;
+- simulator — учебная операция.
+
+В основном портфеле по умолчанию не смешивать simulator и real.
+
+Покупка должна:
+
+1. Проверить инструмент.
+2. Проверить количество и цену.
+3. Проверить валюту.
+4. Проверить account/profile.
+5. Создать idempotency key.
+6. Открыть транзакцию.
+7. Списать средства только в simulator-режиме.
+8. Создать или обновить позицию.
+9. Пересчитать среднюю стоимость.
+10. Создать transaction record.
+11. Записать audit event.
+12. Commit.
+13. Вернуть новую позицию, баланс и transaction ID.
+
+Продажа должна корректно учитывать частичную продажу, среднюю стоимость и realized P&L.
+
+Импорт реальной покупки не должен списывать simulator-баланс. Он должен создать подтверждённую историческую операцию и пересчитать portfolio snapshot.
+
+Повторная загрузка одной выписки не должна создавать дубли.
+
+
+8. РЕАЛЬНЫЕ КОТИРОВКИ
+
+Не использовать Math.random(), захардкоженные цены, случайные проценты и fake market data.
+
+Создать интерфейс:
+
+QuoteProvider:
+
+- SearchInstruments;
+- GetLatestQuote;
+- GetHistoricalQuotes;
+- GetMarketStatus;
+- GetTradingCalendar.
+
+Первый адаптер может быть MOEX ISS. Второй адаптер должен подключаться через тот же интерфейс.
+
+Каждая quote должна хранить:
+
+- instrument_id;
+- provider;
+- provider_instrument_id;
+- exchange;
+- currency;
+- timestamp;
+- open;
+- high;
+- low;
+- close;
+- last;
+- volume;
+- market_status;
+- data_status;
+- received_at;
+- raw_payload.
+
+Статусы:
+
+- live;
+- delayed;
+- end_of_day;
+- stale;
+- unavailable;
+- rejected.
+
+Если API-провайдер недоступен, показывать последнее сохранённое фактическое значение и время его получения. Не называть его текущей live-ценой.
+
+
+9. НАСТОЯЩИЕ НОВОСТИ
+
+Создать NewsProvider interface:
+
+- FetchLatest;
+- FetchByTopic;
+- FetchByInstrument;
+- GetSourceStatus;
+- VerifyURL.
+
+Начать с RSS/API официальных регуляторов, бирж, компаний и финансовых СМИ, разрешённых условиями использования.
+
+Каждая новость должна иметь:
+
+- source_id;
+- source_name;
+- external_id;
+- canonical_url;
+- title;
+- summary;
+- published_at;
+- fetched_at;
+- category;
+- related_instruments;
+- verification_status;
+- content_hash.
+
+Не показывать общие мировые новости, не относящиеся к экономике, инвестициям, бирже, компаниям, облигациям, валютам или криптовалютам.
+
+Не удалять ссылку на первоисточник после AI-обработки.
+
+
+10. ВСТРОЕННЫЙ GROK/XAI
+
+Grok — обязательный backend-контур, а не декоративный чат.
+
+Поддержать два режима:
+
+1. Server-side XAI_API_KEY в защищённой переменной web/backend.
+2. Runtime key, введённый пользователем в настройках EXE.
+
+Ключ:
+
+- не хранить в SQLite;
+- не хранить в PostgreSQL;
+- не хранить в AI history;
+- не писать в лог;
+- не включать во frontend bundle;
+- не показывать в ошибке;
+- не отправлять в чат.
+
+Для одного AI-запроса backend должен собрать контекст:
+
+- пользовательский вопрос;
+- портфель;
+- реальные позиции;
+- операции, относящиеся к вопросу;
+- количество;
+- среднюю стоимость;
+- текущую котировку;
+- timestamp котировки;
+- статус котировки;
+- P&L;
+- комиссии;
+- дивиденды;
+- свежие релевантные новости;
+- URL и source IDs;
+- исторические ряды при необходимости;
+- data_quality;
+- отсутствующие данные.
+
+Grok не получает прямой доступ к базе.
+
+Модель по умолчанию: grok-4.7-latest.
+
+Минимальный structured response:
+
+{
+  "summary": "...",
+  "facts": [
+    {"statement": "...", "source_ids": ["..."], "as_of": "..."}
+  ],
+  "portfolio_effect": [
+    {"instrument_id": "...", "effect": "positive|negative|neutral|unknown", "explanation": "...", "source_ids": ["..."]}
+  ],
+  "calculations": [
+    {"name": "...", "formula": "...", "result": "...", "input_ids": ["..."]}
+  ],
+  "risks": ["..."],
+  "missing_data": ["..."],
+  "sources": [
+    {"id": "...", "title": "...", "url": "...", "published_at": "..."}
+  ]
+}
+
+Отклонять ответ Grok, если:
+
+- JSON не проходит schema;
+- нет summary;
+- указан несуществующий source_id;
+- названа котировка, которой не было в контексте;
+- есть несуществующий URL;
+- ключ попал в ответ;
+- AI не использовал портфель при вопросе о портфеле;
+- источник unavailable выдан как подтверждённый факт.
+
+Если Grok недоступен, показывать техническую ошибку, а не одинаковый локальный fallback на любой вопрос.
+
+История сохраняет question, answer, model, prompt_version, context_hash, source IDs, quote IDs и portfolio snapshot ID, но не API key.
+
+
+11. FRONTEND И BACKEND ДОЛЖНЫ БЫТЬ СОГЛАСОВАНЫ
+
+Для каждого frontend действия определить backend contract.
+
+Проверить:
+
+- правильный URL;
+- HTTP method;
+- JSON content type;
+- schema input;
+- cookie/session или local profile header;
+- обработку 401/403/404/409/422/500;
+- отображение backend error;
+- повторный запрос после ошибки;
+- загрузку данных после успешной mutation.
+
+Не показывать кнопку «Купить», если backend не имеет соответствующего рабочего use case.
+Не показывать кнопку «Обновить новости», если worker или endpoint не подключён.
+Не показывать «Grok готов», если ключ и провайдер не проверены.
+
+
+12. ФОНОВЫЕ ЗАДАЧИ
+
+Для desktop использовать SQLite job_queue или локальный worker.
+Для web использовать PostgreSQL outbox и workers, позднее Redis/NATS при необходимости.
+
+Задачи:
+
+- market quotes sync;
+- historical data backfill;
+- news fetch;
+- news deduplication;
+- instrument linking;
+- portfolio revaluation;
+- analytics snapshot;
+- alert evaluation;
+- SQLite backup;
+- provider healthcheck.
+
+Каждая задача должна иметь timeout, retry, exponential backoff, attempts, last_error, next_run_at и processed_at.
+
+Событие публиковать только после успешного commit основной транзакции.
+
+
+13. МИКРОСЕРВИСЫ ИЛИ МОДУЛЬНЫЙ BACKEND
+
+Если проект действительно переводится на Go, сначала сделать modular monolith с такими пакетами:
+
+- profile;
+- portfolio;
+- importservice;
+- instruments;
+- marketdata;
+- news;
+- analytics;
+- ai;
+- alerts;
+- admin;
+- database;
+- observability.
+
+После стабилизации выделять процессы:
+
+- api-gateway;
+- worker-market;
+- worker-news;
+- worker-analytics;
+- worker-ai;
+- desktop-server.
+
+Не создавать 10 сетевых сервисов до того, как определены domain contracts и integration tests.
+
+Каждый сервис должен иметь health endpoint и структурированные логи.
+
+
+14. ЧТО УЖЕ НУЖНО ПРОВЕРИТЬ В ПРИЛОЖЕННОМ EXE
+
+На чистой Windows-машине проверить:
+
+1. EXE запускается без Node.js и Go.
+2. Backend стартует до появления окна или приложение показывает понятную ошибку.
+3. SQLite создаётся в %APPDATA%/Finova/data.
+4. Данные не создаются внутри Temp.
+5. /api/health отвечает 200.
+6. /api/readiness отвечает 200 после готовности базы.
+7. Профиль сохраняется после перезапуска.
+8. Операция сохраняется после перезапуска.
+9. News endpoint возвращает JSON, а не index.html.
+10. AI endpoint возвращает JSON, а не index.html.
+11. В startup.log нет API keys.
+12. При неправильном ключе Grok показывается понятная ошибка.
+13. При недоступном источнике котировок не появляется выдуманная цена.
+14. EXE не зависит от Vite runtime в production.
+15. Миграция базы не удаляет старые записи.
+
+
+15. ТЕСТЫ, КОТОРЫЕ НУЖНО ОБЯЗАТЕЛЬНО ПОЛУЧИТЬ
+
+Unit tests:
+
+- average cost;
+- buy;
+- partial sell;
+- realized P&L;
+- unrealized P&L;
+- fees;
+- dividends;
+- idempotency;
+- news deduplication;
+- quote staleness;
+- Grok schema validation.
+
+Integration tests:
+
+- SQLite migration;
+- SQLite persistence after restart;
+- transaction rollback;
+- repeated import without duplicates;
+- portfolio summary;
+- real provider adapter boundary;
+- news provider boundary;
+- AI context builder;
+- AI key redaction;
+- source ID validation.
+
+E2E smoke test:
+
+1. Создать пустой профиль.
+2. Импортировать fixture CSV.
+3. Проверить количество операций.
+4. Проверить позиции.
+5. Получить котировку через provider adapter или проверенный fixture.
+6. Загрузить news fixture с настоящей структурой source link.
+7. Запросить Grok через mock boundary.
+8. Проверить source IDs.
+9. Закрыть приложение.
+10. Запустить снова.
+11. Проверить, что профиль, операции, позиции и история сохранились.
+
+Тесты не должны писать в production-базу.
+
+
+16. ПЛАН ИСПРАВЛЕНИЯ ПО ЭТАПАМ
+
+Этап 1. Диагностика
+
+- найти исходники;
+- запустить EXE;
+- получить startup logs;
+- проверить health/readiness;
+- составить карту кнопок;
+- составить карту API;
+- найти все fake/demo/fallback участки;
+- составить список работающих и неработающих функций.
+
+Этап 2. Persistence
+
+- исправить каталог SQLite;
+- включить миграции;
+- убрать demo seed;
+- добавить backup;
+- проверить перезапуск.
+
+Этап 3. Backend contracts
+
+- исправить JSON errors;
+- устранить HTML вместо JSON;
+- добавить idempotency;
+- сделать реальные transaction boundaries;
+- подключить audit log.
+
+Этап 4. Portfolio
+
+- импорт CSV/XLSX;
+- операции;
+- позиции;
+- P&L;
+- комиссии;
+- дивиденды;
+- раздельный simulator.
+
+Этап 5. Market data
+
+- реальный provider adapter;
+- MOEX ISS как первый источник при подходящем рынке;
+- статусы live/delayed/stale;
+- время обновления;
+- обработка недоступности.
+
+Этап 6. News
+
+- реальные RSS/API;
+- фильтрация финансовых тем;
+- source links;
+- дедупликация;
+- связь с instruments.
+
+Этап 7. Grok
+
+- поле ключа в настройках;
+- secure handling;
+- context builder;
+- user question;
+- portfolio/news/quotes context;
+- structured JSON;
+- source validation;
+- AI history.
+
+Этап 8. Acceptance
+
+- прогнать полный smoke test;
+- собрать EXE;
+- проверить EXE на чистом каталоге;
+- проверить повторный запуск;
+- предоставить фактический отчёт с логами и результатами.
+
+
+17. ЗАПРЕТ НА ЛОЖНЫЙ ОТЧЁТ
+
+В финальном отчёте нельзя писать «всё работает», если проверена только сборка.
+
+Отдельно указывать:
+
+- проверено на Windows или только собрано в Linux;
+- проверен ли запуск EXE;
+- проверена ли SQLite persistence;
+- проверен ли реальный внешний provider;
+- проверен ли Grok с действующим ключом;
+- проверены ли новости;
+- какие функции не проверены;
+- какие ключи и внешние зависимости нужны пользователю.
+
+Если внешние API-ключи отсутствуют, провести все возможные тесты с mock boundary, но явно написать, что live provider не проверен.
+
+Если нет исходников, не обещать исправление бинарного EXE. Попросить репозиторий или архив проекта.
+
+
+18. ФИНАЛЬНЫЙ КРИТЕРИЙ ГОТОВНОСТИ
+
+Finova готова только тогда, когда выполнена цепочка:
+
+пользовательское действие → frontend request → backend use case → transaction → SQLite/PostgreSQL → фактический response → обновление интерфейса → повторный запуск без потери данных.
+
+Для рыночной аналитики обязательна цепочка:
+
+реальная операция → instrument ID → котировка с источником и timestamp → расчёт позиции → news article с URL → context builder → Grok JSON → проверенные source IDs → сохранённая AI history.
+
+Если любой участок отсутствует, функция не считается готовой.
